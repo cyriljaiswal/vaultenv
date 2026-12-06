@@ -1,7 +1,7 @@
 # envvault
 
 A passphrase-encrypted local CLI vault in Python for storing environment variables, API keys, and reusable shell or Git commands safely—without risking plaintext secrets in `.env` files or Git commits.
-
+    
 ## Features
 
 - **Strong Local Encryption:** Derives a 256-bit key using **PBKDF2-HMAC-SHA256** (480,000 iterations) with a random salt and encrypts vault payloads using **Fernet** (`cryptography`).
