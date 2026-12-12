@@ -11,7 +11,7 @@ A passphrase-encrypted local CLI vault in Python for storing environment variabl
 
 ## Tech Stack
 
-- **Language:** Python 3.10+
+- **Language:** Python 3.10+   
 - **Cryptography:** `cryptography` (`Fernet`, `PBKDF2HMAC`, `SHA-256`)
 - **Testing:** `unittest` (Python standard library)
 
