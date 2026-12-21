@@ -15,7 +15,7 @@ A passphrase-encrypted local CLI vault in Python for storing environment variabl
 - **Cryptography:** `cryptography` (`Fernet`, `PBKDF2HMAC`, `SHA-256`)
 - **Testing:** `unittest` (Python standard library)
 
-## Project Structure
+## Project Structure   
 
 ```text
 envvault/
