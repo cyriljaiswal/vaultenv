@@ -40,7 +40,7 @@ python envvault.py --help
 
 ### 2. Local Web UI (Loopback Only)
 
-```bash
+```bash   
 streamlit run app.py --server.address 127.0.0.1
 ```
 
