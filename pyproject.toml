@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vaultenv"
+version = "0.2.0"
+description = "Encrypted local secrets and .env manager with CLI and Streamlit UI"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "cryptography",
+  "streamlit>=1.40.0",
+]
+
+[project.scripts]
+envvault = "envvault:main"
+
+[tool.setuptools]
+py-modules = ["envvault", "app"]
