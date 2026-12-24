@@ -9,7 +9,7 @@ A Python-based secrets and environment variable manager with an encrypted CLI (`
 * **Local Web UI (`app.py`)**: Browser dashboard bound to `127.0.0.1` with passphrase unlock/lock, key/tag search, tag filtering, masked/revealed values, add/update/delete forms, and `.env` import/export.
 * **Automated Tests**: Unit test coverage in `test_envvault.py`.
 
-## Project Structure
+## Project Structure    
 
 ```text
 vaultenv/
