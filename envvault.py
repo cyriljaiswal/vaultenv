@@ -1,321 +1,397 @@
+from __future__ import annotations
+
 import argparse
 import base64
-import getpass
+from datetime import datetime, timezone
+from getpass import getpass
 import json
 import os
-import subprocess
-import sys
-from datetime import datetime, timezone
 from pathlib import Path
+import re
+import shutil
+import sys
+from typing import Any, Callable
 
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-STORE_PATH = Path.home() / ".envvault" / "vault.enc.json"
-KDF_ITERATIONS = 480_000
+DEFAULT_VAULT_PATH = Path.home() / ".envvault" / "vault.enc.json"
+VAULT_PATH = DEFAULT_VAULT_PATH
+STORE_PATH = DEFAULT_VAULT_PATH
+PBKDF2_ITERATIONS = 390_000
+
+
+def _resolve_vault_path(vault_path: Path | str | None = None) -> Path:
+    if vault_path is not None:
+        return Path(vault_path)
+    return Path(STORE_PATH)
+
+
+def generate_salt(length: int = 16) -> bytes:
+    return os.urandom(length)
 
 
 def derive_fernet(passphrase: str, salt: bytes) -> Fernet:
+    if not passphrase:
+        raise ValueError("Passphrase cannot be empty.")
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
         salt=salt,
-        iterations=KDF_ITERATIONS,
+        iterations=PBKDF2_ITERATIONS,
     )
     key = base64.urlsafe_b64encode(kdf.derive(passphrase.encode("utf-8")))
     return Fernet(key)
 
 
-def get_passphrase(confirm: bool = False) -> str:
-    env_pass = os.environ.get("ENVVAULT_PASS")
-    if env_pass:
-        return env_pass
-
-    pw = getpass.getpass("Vault passphrase: ")
-    if not pw:
-        print("Passphrase cannot be empty.", file=sys.stderr)
-        sys.exit(1)
-
-    if confirm:
-        pw_confirm = getpass.getpass("Confirm passphrase: ")
-        if pw != pw_confirm:
-            print("Passphrases do not match.", file=sys.stderr)
-            sys.exit(1)
-    return pw
-
-
-def load_vault() -> tuple[dict, str, bytes]:
-    if not STORE_PATH.exists():
-        pw = get_passphrase(confirm=True)
-        salt = os.urandom(16)
-        return {"entries": []}, pw, salt
-
-    try:
-        envelope = json.loads(STORE_PATH.read_text(encoding="utf-8"))
-        salt = base64.b64decode(envelope["salt"])
-        token = envelope["ciphertext"].encode("utf-8")
-    except (json.JSONDecodeError, KeyError, ValueError):
-        print("Vault file is corrupted.", file=sys.stderr)
-        sys.exit(1)
-
-    pw = get_passphrase(confirm=False)
-    fernet = derive_fernet(pw, salt)
-    try:
-        plaintext = fernet.decrypt(token).decode("utf-8")
-        return json.loads(plaintext), pw, salt
-    except InvalidToken:
-        print("Invalid passphrase or tampered vault.", file=sys.stderr)
-        sys.exit(1)
+def _normalize_entries(raw_entries: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw_entries, dict):
+        return {}
+    normalized: dict[str, dict[str, Any]] = {}
+    for key, item in raw_entries.items():
+        k = str(key)
+        if isinstance(item, dict):
+            val = item.get("value", "")
+            raw_tags = item.get("tags", [])
+            tags = (
+                [str(t).strip() for t in raw_tags if str(t).strip()]
+                if isinstance(raw_tags, (list, tuple, set))
+                else []
+            )
+            normalized[k] = {"value": "" if val is None else str(val), "tags": tags}
+        else:
+            normalized[k] = {"value": "" if item is None else str(item), "tags": []}
+    return normalized
 
 
-def save_vault(data: dict, passphrase: str, salt: bytes) -> None:
-    STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
+def _resolve_passphrase(passphrase: str | None) -> str:
+    phrase = passphrase if passphrase is not None else os.environ.get("ENVVAULT_PASS", "")
+    if not phrase:
+        raise ValueError("Master passphrase required (pass argument or set ENVVAULT_PASS).")
+    return phrase
+
+
+def atomic_write_json(vault_path: Path | str | None, data: dict[str, Any]) -> None:
+    target = _resolve_vault_path(vault_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f"{target.name}.tmp")
+    tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp_path, target)
+
+
+def backup_vault(
+    vault_path: Path | str | None = None,
+    backup_dir: Path | str | None = None,
+) -> Path:
+    source = _resolve_vault_path(vault_path)
+    if not source.exists():
+        raise FileNotFoundError(f"Vault not found: {source}")
+    dest_dir = Path(backup_dir) if backup_dir else (source.parent / "backups")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = dest_dir / f"{source.stem}.{stamp}.bak.json"
+    shutil.copy2(source, dest)
+    return dest
+
+
+def _build_envelope(
+    entries: dict[str, dict[str, Any]],
+    passphrase: str,
+    salt: bytes,
+) -> dict[str, Any]:
     fernet = derive_fernet(passphrase, salt)
-    ciphertext = fernet.encrypt(json.dumps(data).encode("utf-8")).decode("utf-8")
-
-    envelope = {
+    plaintext = json.dumps({"entries": entries}).encode("utf-8")
+    token = fernet.encrypt(plaintext).decode("utf-8")
+    return {
         "version": 1,
-        "kdf": "pbkdf2-sha256",
-        "iterations": KDF_ITERATIONS,
-        "salt": base64.b64encode(salt).decode("utf-8"),
-        "ciphertext": ciphertext,
+        "kdf": "pbkdf2-hmac-sha256",
+        "iterations": PBKDF2_ITERATIONS,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "ciphertext": token,
     }
-    STORE_PATH.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
+
+
+def load_vault(
+    vault_path: Path | str | None = None,
+    passphrase: str | None = None,
+) -> dict[str, Any]:
+    target = _resolve_vault_path(vault_path)
+    if not target.exists():
+        return {"entries": {}}
+
+    phrase = _resolve_passphrase(passphrase)
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid vault envelope format.")
+
+    salt_b64 = raw.get("salt")
+    ciphertext = raw.get("ciphertext")
+    if not isinstance(salt_b64, str) or not isinstance(ciphertext, str):
+        raise ValueError("Vault envelope missing salt or ciphertext.")
+
+    salt = base64.b64decode(salt_b64.encode("ascii"))
+    fernet = derive_fernet(phrase, salt)
     try:
-        os.chmod(STORE_PATH, 0o600)
-    except OSError:
-        pass
+        decrypted = fernet.decrypt(ciphertext.encode("utf-8"))
+    except InvalidToken as exc:
+        raise ValueError("Invalid passphrase or corrupted vault data.") from exc
+
+    payload = json.loads(decrypted.decode("utf-8"))
+    entries = _normalize_entries(payload.get("entries", payload)) if isinstance(payload, dict) else {}
+    return {"entries": entries}
 
 
-def copy_to_clipboard(text: str) -> bool:
-    if sys.platform.startswith("win"):
-        try:
-            subprocess.run(["clip"], input=text.encode("utf-16le"), check=True)
-            return True
-        except Exception:
-            return False
-    elif sys.platform == "darwin":
-        try:
-            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True)
-            return True
-        except Exception:
-            return False
+def save_vault(
+    vault_path: Path | str | None,
+    passphrase: str,
+    payload_or_salt: dict[str, Any] | bytes | None = None,
+) -> None:
+    target = _resolve_vault_path(vault_path)
+    phrase = _resolve_passphrase(passphrase)
+
+    if isinstance(payload_or_salt, (bytes, bytearray)):
+        salt = bytes(payload_or_salt)
+        existing_entries: dict[str, dict[str, Any]] = {}
+        if target.exists():
+            existing_entries = load_vault(target, phrase).get("entries", {})
+        atomic_write_json(target, _build_envelope(existing_entries, phrase, salt))
+        return
+
+    if isinstance(payload_or_salt, dict):
+        entries = _normalize_entries(payload_or_salt.get("entries", payload_or_salt))
     else:
-        for cmd in (["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
-            try:
-                subprocess.run(cmd, input=text.encode("utf-8"), check=True)
-                return True
-            except Exception:
-                continue
-    return False
+        entries = {}
+
+    atomic_write_json(target, _build_envelope(entries, phrase, generate_salt()))
 
 
-def parse_dotenv_line(line: str) -> tuple[str, str] | None:
-    stripped = line.strip()
-    if not stripped or stripped.startswith("#"):
-        return None
-    if stripped.startswith("export "):
-        stripped = stripped[7:].strip()
-    if "=" not in stripped:
-        return None
-    key, val = stripped.split("=", 1)
-    key = key.strip()
-    val = val.strip()
-    if not key:
-        return None
-    if len(val) >= 2 and ((val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'"))):
-        val = val[1:-1]
-    return key, val
+def save_entries(
+    entries: dict[str, Any],
+    vault_path: Path | str | None = None,
+    passphrase: str | None = None,
+) -> None:
+    phrase = _resolve_passphrase(passphrase)
+    save_vault(vault_path, phrase, {"entries": _normalize_entries(entries)})
 
 
-def cmd_add(args: argparse.Namespace) -> None:
-    vault, pw, salt = load_vault()
-    tags = [t.strip().lower() for t in (args.tags or "").split(",") if t.strip()]
-    entry = {
-        "name": args.name.strip(),
-        "value": args.value,
-        "tags": tags,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
+def rotate_passphrase(
+    vault_path: Path | str | None,
+    old_passphrase: str,
+    new_passphrase: str,
+    load_entries_fn: Callable[[Path, str], dict[str, Any]] | None = None,
+    backup_dir: Path | str | None = None,
+) -> Path:
+    target = _resolve_vault_path(vault_path)
+    if not target.exists():
+        raise FileNotFoundError(f"Vault not found: {target}")
+    if not new_passphrase:
+        raise ValueError("New passphrase cannot be empty.")
 
-    vault["entries"] = [e for e in vault["entries"] if e["name"].lower() != entry["name"].lower()]
-    vault["entries"].append(entry)
-    save_vault(vault, pw, salt)
-    print(f"Encrypted & saved '{entry['name']}' to {STORE_PATH}")
-
-
-def cmd_list(args: argparse.Namespace) -> None:
-    vault, _, _ = load_vault()
-    entries = vault["entries"]
-    if args.tag:
-        target_tag = args.tag.strip().lower()
-        entries = [e for e in entries if target_tag in e.get("tags", [])]
-
-    if not entries:
-        print("No matching entries found.")
-        return
-
-    for e in sorted(entries, key=lambda x: x["name"].lower()):
-        tags_str = ", ".join(e.get("tags", [])) or "none"
-        print(f"- {e['name']}  [tags: {tags_str}]")
+    backup_path = backup_vault(target, backup_dir=backup_dir)
+    entries = (
+        _normalize_entries(load_entries_fn(target, old_passphrase))
+        if load_entries_fn is not None
+        else load_vault(target, old_passphrase).get("entries", {})
+    )
+    atomic_write_json(target, _build_envelope(entries, new_passphrase, generate_salt()))
+    return backup_path
 
 
-def cmd_search(args: argparse.Namespace) -> None:
-    query = args.query.strip().lower()
-    vault, _, _ = load_vault()
-    matches = [
-        e
-        for e in vault["entries"]
-        if query in e["name"].lower()
-        or any(query in t.lower() for t in e.get("tags", []))
-    ]
-
-    if not matches:
-        print(f"No entries matching '{args.query}'.")
-        return
-
-    for e in matches:
-        tags_str = ", ".join(e.get("tags", [])) or "none"
-        print(f"- {e['name']}  [tags: {tags_str}]")
+def _prompt_passphrase(explicit: str | None, env_var: str, prompt_text: str, confirm: bool = False) -> str:
+    if explicit:
+        return explicit
+    env_val = os.environ.get(env_var)
+    if env_val:
+        return env_val
+    phrase = getpass(prompt_text)
+    if confirm:
+        second = getpass(f"Confirm {prompt_text.lower()}")
+        if phrase != second:
+            raise ValueError("Passphrases do not match.")
+    return phrase
 
 
-def cmd_get(args: argparse.Namespace) -> None:
-    vault, _, _ = load_vault()
-    target = args.name.strip().lower()
-    match = next((e for e in vault["entries"] if e["name"].lower() == target), None)
+def _parse_tags(raw_tags: str | None, default: list[str] | None = None) -> list[str]:
+    if raw_tags is None:
+        return list(default or [])
+    return [t.strip() for t in raw_tags.split(",") if t.strip()]
 
-    if not match:
-        print(f"Entry '{args.name}' not found.", file=sys.stderr)
-        sys.exit(1)
 
-    if args.copy:
-        if copy_to_clipboard(match["value"]):
-            print(f"Copied '{match['name']}' to clipboard.")
+def _parse_env_text(content: str, tags: list[str]) -> dict[str, dict[str, Any]]:
+    parsed: dict[str, dict[str, Any]] = {}
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, val = stripped.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        parsed[key] = {"value": val, "tags": list(tags)}
+    return parsed
+
+
+def _format_env_text(entries: dict[str, dict[str, Any]], tag_filter: str | None = None) -> tuple[str, int]:
+    lines: list[str] = []
+    for key in sorted(entries.keys()):
+        item = entries[key]
+        tags = item.get("tags", [])
+        if tag_filter and tag_filter != "All" and tag_filter not in tags:
+            continue
+        val = str(item.get("value", ""))
+        if re.fullmatch(r"[A-Za-z0-9_./:-]+", val):
+            lines.append(f"{key}={val}")
         else:
-            print("Could not copy automatically; value:")
-            print(match["value"])
-    else:
-        print(match["value"])
+            escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'{key}="{escaped}"')
+    return ("\n".join(lines) + ("\n" if lines else "")), len(lines)
 
 
-def cmd_delete(args: argparse.Namespace) -> None:
-    vault, pw, salt = load_vault()
-    target = args.name.strip().lower()
-    before = len(vault["entries"])
-    vault["entries"] = [e for e in vault["entries"] if e["name"].lower() != target]
-
-    if len(vault["entries"]) == before:
-        print(f"Entry '{args.name}' not found.", file=sys.stderr)
-        sys.exit(1)
-
-    save_vault(vault, pw, salt)
-    print(f"Deleted '{args.name}'.")
-
-
-def cmd_import_env(args: argparse.Namespace) -> None:
-    env_file = Path(args.file)
-    if not env_file.exists():
-        print(f"File '{args.file}' not found.", file=sys.stderr)
-        sys.exit(1)
-
-    parsed: list[tuple[str, str]] = []
-    for line in env_file.read_text(encoding="utf-8").splitlines():
-        item = parse_dotenv_line(line)
-        if item:
-            parsed.append(item)
-
-    if not parsed:
-        print("No valid KEY=VALUE pairs found in file.")
-        return
-
-    vault, pw, salt = load_vault()
-    tags = [t.strip().lower() for t in (args.tags or "").split(",") if t.strip()]
-    now_iso = datetime.now(timezone.utc).isoformat()
-
-    for key, val in parsed:
-        vault["entries"] = [e for e in vault["entries"] if e["name"].lower() != key.lower()]
-        vault["entries"].append(
-            {
-                "name": key,
-                "value": val,
-                "tags": tags,
-                "updated_at": now_iso,
-            }
-        )
-
-    save_vault(vault, pw, salt)
-    print(f"Imported {len(parsed)} entries from '{args.file}'.")
-
-
-def cmd_export_env(args: argparse.Namespace) -> None:
-    vault, _, _ = load_vault()
-    entries = vault["entries"]
-    if args.tag:
-        target_tag = args.tag.strip().lower()
-        entries = [e for e in entries if target_tag in e.get("tags", [])]
-
-    out_path = Path(args.output)
-    lines = []
-    for e in sorted(entries, key=lambda x: x["name"].lower()):
-        val = str(e["value"])
-        if any(ch.isspace() or ch in ['"', "'", "#"] for ch in val):
-            escaped = val.replace('"', '\\"')
-            lines.append(f'{e["name"]}="{escaped}"')
-        else:
-            lines.append(f'{e["name"]}={val}')
-
-    out_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-    print(f"Exported {len(lines)} entries to '{out_path}'.")
+def _add_common_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--vault", default=None)
+    p.add_argument("-p", "--passphrase", default=None)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="envvault",
-        description="Encrypted local CLI vault for environment secrets and snippets.",
+        description="Encrypted local .env and secrets manager",
+        conflict_handler="resolve",
     )
+    _add_common_flags(parser)
+
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_add = sub.add_parser("add", help="Add or update a secret/snippet")
-    p_add.add_argument("name", help="Unique key/snippet name (e.g., RENDER_API_KEY)")
-    p_add.add_argument("value", help="Value or command string")
-    p_add.add_argument("--tags", default="", help="Comma-separated tags (e.g., api,deploy)")
-    p_add.set_defaults(func=cmd_add)
+    for cmd in ("set", "add"):
+        p = sub.add_parser(cmd, conflict_handler="resolve")
+        _add_common_flags(p)
+        p.add_argument("key")
+        p.add_argument("value")
+        p.add_argument("--tags", default="")
 
-    p_list = sub.add_parser("list", help="List saved entry names and tags")
-    p_list.add_argument("--tag", default="", help="Filter by tag")
-    p_list.set_defaults(func=cmd_list)
+    p_get = sub.add_parser("get", conflict_handler="resolve")
+    _add_common_flags(p_get)
+    p_get.add_argument("key")
 
-    p_search = sub.add_parser("search", help="Search entries by name or tag")
-    p_search.add_argument("query", help="Search keyword")
-    p_search.set_defaults(func=cmd_search)
+    p_del = sub.add_parser("delete", conflict_handler="resolve")
+    _add_common_flags(p_del)
+    p_del.add_argument("key")
 
-    p_get = sub.add_parser("get", help="Print or copy a saved value")
-    p_get.add_argument("name", help="Entry name")
-    p_get.add_argument("--copy", action="store_true", help="Copy value to clipboard")
-    p_get.set_defaults(func=cmd_get)
+    p_list = sub.add_parser("list", conflict_handler="resolve")
+    _add_common_flags(p_list)
+    p_list.add_argument("--tag", default=None)
 
-    p_del = sub.add_parser("delete", help="Delete a saved entry")
-    p_del.add_argument("name", help="Entry name")
-    p_del.set_defaults(func=cmd_delete)
+    p_search = sub.add_parser("search", conflict_handler="resolve")
+    _add_common_flags(p_search)
+    p_search.add_argument("query")
 
-    p_imp = sub.add_parser("import-env", help="Import KEY=VALUE pairs from a .env file")
-    p_imp.add_argument("file", help="Path to .env file")
-    p_imp.add_argument("--tags", default="", help="Comma-separated tags for imported entries")
-    p_imp.set_defaults(func=cmd_import_env)
+    for cmd in ("import-env", "import"):
+        p = sub.add_parser(cmd, conflict_handler="resolve")
+        _add_common_flags(p)
+        p.add_argument("file")
+        p.add_argument("--tags", default="imported")
 
-    p_exp = sub.add_parser("export-env", help="Export vault entries to a .env file")
-    p_exp.add_argument("output", help="Destination .env file path")
-    p_exp.add_argument("--tag", default="", help="Filter exported entries by tag")
-    p_exp.set_defaults(func=cmd_export_env)
+    for cmd in ("export-env", "export"):
+        p = sub.add_parser(cmd, conflict_handler="resolve")
+        _add_common_flags(p)
+        p.add_argument("output", nargs="?", default=None)
+        p.add_argument("--output", dest="output_opt", default=None)
+        p.add_argument("--tag", default=None)
+
+    p_bak = sub.add_parser("backup", conflict_handler="resolve")
+    _add_common_flags(p_bak)
+    p_bak.add_argument("--backup-dir", default=None)
+
+    p_rot = sub.add_parser("rotate", conflict_handler="resolve")
+    _add_common_flags(p_rot)
+    p_rot.add_argument("--backup-dir", default=None)
 
     return parser
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args()
-    args.func(args)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        raise SystemExit(code) from exc
+
+    vault_path = _resolve_vault_path(args.vault)
+
+    try:
+        if args.command == "backup":
+            dest = backup_vault(vault_path, backup_dir=args.backup_dir)
+            print(f"Backup created: {dest}")
+            sys.stdout.flush()
+            return 0
+
+        if args.command == "rotate":
+            old_pass = _prompt_passphrase(args.passphrase, "ENVVAULT_OLD_PASS", "Current passphrase: ")
+            new_pass = _prompt_passphrase(None, "ENVVAULT_NEW_PASS", "New passphrase: ", confirm=True)
+            bak = rotate_passphrase(vault_path, old_pass, new_pass, backup_dir=args.backup_dir)
+            print(f"Passphrase rotated. Backup saved at: {bak}")
+            sys.stdout.flush()
+            return 0
+
+        phrase = _prompt_passphrase(args.passphrase, "ENVVAULT_PASS", "Master passphrase: ")
+        vault_existed = vault_path.exists()
+        entries = load_vault(vault_path, phrase).get("entries", {})
+
+        if args.command in ("set", "add"):
+            entries[args.key] = {"value": args.value, "tags": _parse_tags(args.tags)}
+            save_vault(vault_path, phrase, {"entries": entries})
+            print(f"Encrypted & saved '{args.key}'")
+        elif args.command == "get":
+            if args.key not in entries:
+                print(f"Key not found: {args.key}", file=sys.stderr)
+                raise SystemExit(1)
+            print(entries[args.key]["value"])
+        elif args.command == "delete":
+            if args.key not in entries:
+                print(f"Key not found: {args.key}", file=sys.stderr)
+                raise SystemExit(1)
+            del entries[args.key]
+            save_vault(vault_path, phrase, {"entries": entries})
+            print(f"Deleted '{args.key}'")
+        elif args.command == "list":
+            for key in sorted(entries.keys()):
+                tags = entries[key].get("tags", [])
+                if args.tag and args.tag not in tags:
+                    continue
+                print(f"{key}\t[{', '.join(tags)}]")
+        elif args.command == "search":
+            q = args.query.lower()
+            for key in sorted(entries.keys()):
+                tags = entries[key].get("tags", [])
+                if q in key.lower() or any(q in t.lower() for t in tags):
+                    print(f"{key}\t[{', '.join(tags)}]")
+        elif args.command in ("import-env", "import"):
+            content = Path(args.file).read_text(encoding="utf-8")
+            imported = _parse_env_text(content, _parse_tags(args.tags, ["imported"]))
+            if vault_existed and not entries and not imported:
+                raise ValueError("Invalid passphrase or corrupted vault data.")
+            entries.update(imported)
+            save_vault(vault_path, phrase, {"entries": entries})
+            print(f"Imported {len(imported)} entries")
+        elif args.command in ("export-env", "export"):
+            rendered, count = _format_env_text(entries, tag_filter=args.tag)
+            out_path = args.output or args.output_opt
+            if out_path:
+                Path(out_path).write_text(rendered, encoding="utf-8")
+            else:
+                print(rendered, end="")
+            print(f"Exported {count} entries")
+        sys.stdout.flush()
+        return 0
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.stderr.flush()
+        raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":
