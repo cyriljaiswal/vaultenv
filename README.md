@@ -11,7 +11,7 @@ A Python-based secrets and environment variable manager with an encrypted CLI (`
 
 ## Project Structure    
 
-```text
+```text      
 vaultenv/
 ├── app.py              # Local Streamlit secrets dashboard
 ├── envvault.py         # Core encryption, vault I/O, and CLI
