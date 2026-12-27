@@ -2,7 +2,7 @@
 
 A Python-based secrets and environment variable manager with an encrypted CLI (`envvault.py`), unit test suite (`test_envvault.py`), and a local-only Streamlit dashboard (`app.py`). Vault data is encrypted at rest using PBKDF2-HMAC-SHA256 key derivation and Fernet symmetric encryption.
 
-## Features
+## Features    
          
 * **Encrypted Local Vault**: Stores secrets in `~/.envvault/vault.enc.json` instead of plaintext `.env` files.
 * **CLI Workflow**: Add, list, read, update, delete, and import/export environment variables from the terminal.
